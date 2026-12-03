@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import requests
 import uvicorn
 from dotenv import load_dotenv
@@ -39,18 +40,19 @@ handler = WebhookHandler(channel_secret=get_channel_secret)
 # ==========================================
 # 1. อ่านและจัดรูปแบบข้อมูลจากไฟล์ CSV
 # ==========================================
-def read_csv_knowledge(file_path: str) -> str:
+MAX_CONTEXT_CHARS = 4500
+MAX_MATCHED_ROWS = 5
+
+def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
     if not os.path.exists(file_path):
         print(f"Error: หาไฟล์ CSV ไม่เจอที่ -> {file_path}")
         raise FileNotFoundError(f"ไม่พบไฟล์ CSV: {file_path}")
 
     rows = None
-    # รองรับทั้ง UTF-8 (Google Sheets / Excel CSV UTF-8) และ cp874 (Excel ภาษาไทยรุ่นเก่า)
     for enc in ("utf-8-sig", "cp874"):
         try:
             with open(file_path, "r", encoding=enc, newline="") as f:
-                reader = csv.reader(f)
-                rows = list(reader)
+                rows = list(csv.reader(f))
                 break
         except UnicodeDecodeError:
             continue
@@ -59,24 +61,51 @@ def read_csv_knowledge(file_path: str) -> str:
         raise ValueError("ไฟล์ CSV ว่างเปล่า หรือมีเฉพาะหัวตารางไม่มีข้อมูล")
 
     headers = rows[0]
-    formatted_records = []
+    q_lower = user_question.lower().strip()
+    cleaned_q = re.sub(
+        r"(อาการ|โรค|วิธี|รักษา|แก้|ยังไง|อย่างไร|คืออะไร|ทำไง|ดีครับ|ดีคะ|ครับ|ค่ะ|\?)",
+        " ",
+        q_lower,
+    )
+    q_words = [w.strip() for w in cleaned_q.split() if len(w.strip()) >= 2]
 
+    scored_records = []
     for i, row in enumerate(rows[1:], start=1):
-        # ข้ามบรรทัดที่ว่างทั้งหมด
         if "".join(row).strip() == "":
             continue
 
+        score = 0
         record_lines = []
         for j, header in enumerate(headers):
             col_name = header.strip() if header.strip() else f"คอลัมน์ {j + 1}"
             cell_val = row[j].strip() if j < len(row) and row[j] else ""
             if cell_val:
                 record_lines.append(f"{col_name}: {cell_val}")
+                cell_lower = cell_val.lower()
+                if len(cell_lower) >= 2 and cell_lower in q_lower:
+                    score += 20 if j == 0 else 10
+                for w in q_words:
+                    if w in cell_lower:
+                        score += 8 if j == 0 else 3
 
         if record_lines:
-            formatted_records.append(f"[รายการที่ {i}]\n" + "\n".join(record_lines))
+            text_block = f"[รายการที่ {i}]\n" + "\n".join(record_lines)
+            scored_records.append((score, i, text_block))
 
-    return "\n\n---\n\n".join(formatted_records)
+    scored_records.sort(key=lambda x: (-x[0], x[1]))
+
+    selected_blocks = []
+    total_chars = 0
+    for score, i, block in scored_records[:MAX_MATCHED_ROWS]:
+        if total_chars + len(block) > MAX_CONTEXT_CHARS:
+            remaining = MAX_CONTEXT_CHARS - total_chars
+            if remaining > 300:
+                selected_blocks.append(block[:remaining] + "...")
+            break
+        selected_blocks.append(block)
+        total_chars += len(block)
+
+    return "\n\n---\n\n".join(selected_blocks)
 
 
 # ==========================================
@@ -142,7 +171,7 @@ def handle_message(event: MessageEvent):
     user_message = event.message.text.strip()
 
     try:
-        csv_content = read_csv_knowledge(CSV_FILE_PATH)
+        csv_content = read_csv_knowledge(CSV_FILE_PATH, user_message)
         ai_reply = ask_ai_from_csv(user_message, csv_content)
     except Exception as e:
         print("Error:", e)
