@@ -30,7 +30,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CSV_FILENAME = os.getenv("DATA_FILE") or "health_data.csv"
 CSV_FILE_PATH = os.path.join(BASE_DIR, CSV_FILENAME)
 
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODEL = "openai/gpt-oss-120b"
 
 configuration = Configuration(access_token=get_access_token)
 handler = WebhookHandler(channel_secret=get_channel_secret)
