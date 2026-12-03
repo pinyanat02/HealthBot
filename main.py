@@ -40,8 +40,8 @@ handler = WebhookHandler(channel_secret=get_channel_secret)
 # ==========================================
 # 1. อ่านและจัดรูปแบบข้อมูลจากไฟล์ CSV
 # ==========================================
-MAX_CONTEXT_CHARS = 4500
-MAX_MATCHED_ROWS = 5
+MAX_CONTEXT_CHARS = 6000
+MAX_MATCHED_ROWS = 8
 
 def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
     if not os.path.exists(file_path):
@@ -62,12 +62,20 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
 
     headers = rows[0]
     q_lower = user_question.lower().strip()
+    # ลบคำฟุ่มเฟือยและช่องว่างออกจากคำถาม
     cleaned_q = re.sub(
-        r"(อาการ|โรค|วิธี|รักษา|แก้|ยังไง|อย่างไร|คืออะไร|ทำไง|ดีครับ|ดีคะ|ครับ|ค่ะ|\?)",
-        " ",
+        r"(บ้าง|ไหม|มั้ย|ครับ|ค่ะ|คะ|\?|\s+)",
+        "",
         q_lower,
     )
-    q_words = [w.strip() for w in cleaned_q.split() if len(w.strip()) >= 2]
+
+    # สร้างกลุ่มตัวอักษรภาษาไทยทีละ 3 ตัว เพื่อจับคู่คำที่พิมพ์ติดกัน
+    q_ngrams = set()
+    if len(cleaned_q) >= 3:
+        for idx in range(len(cleaned_q) - 2):
+            q_ngrams.add(cleaned_q[idx : idx + 3])
+    elif cleaned_q:
+        q_ngrams.add(cleaned_q)
 
     scored_records = []
     for i, row in enumerate(rows[1:], start=1):
@@ -82,17 +90,31 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
             if cell_val:
                 record_lines.append(f"{col_name}: {cell_val}")
                 cell_lower = cell_val.lower()
+
+                # 1. ข้อความในช่องตรงกับในคำถามทั้งหมด
                 if len(cell_lower) >= 2 and cell_lower in q_lower:
-                    score += 20 if j == 0 else 10
-                for w in q_words:
-                    if w in cell_lower:
-                        score += 8 if j == 0 else 3
+                    score += 30 if j == 0 else 15
+
+                # 2. แยกคำย่อยในช่อง CSV (ตามช่องว่าง คอมมา วงเล็บ) แล้วเทียบกับคำถาม
+                cell_tokens = [t for t in re.split(r"[\s,/()\-]+", cell_lower) if len(t) >= 2]
+                for token in cell_tokens:
+                    if token in q_lower:
+                        score += 15 if j == 0 else 6
+
+                # 3. จับคู่กลุ่มตัวอักษรภาษาไทย 3 ตัว (แก้ปัญหาพิมพ์ติดกันหรือคำใกล้เคียง)
+                for ng in q_ngrams:
+                    if ng in cell_lower:
+                        score += 4 if j == 0 else 1
 
         if record_lines:
             text_block = f"[รายการที่ {i}]\n" + "\n".join(record_lines)
             scored_records.append((score, i, text_block))
 
     scored_records.sort(key=lambda x: (-x[0], x[1]))
+
+    # แสดงผลใน Render Logs เพื่อเช็กว่าค้นเจอแถวไหนบ้าง
+    top_debug = [(r[1], r[0]) for r in scored_records[:5]]
+    print(f"คำถาม: '{user_question}' | แถวที่ได้คะแนนสูงสุด (แถวที่, คะแนน): {top_debug}")
 
     selected_blocks = []
     total_chars = 0
@@ -106,8 +128,6 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
         total_chars += len(block)
 
     return "\n\n---\n\n".join(selected_blocks)
-
-
 # ==========================================
 # 2. ส่งคำถามและข้อมูลจาก CSV ให้ AI ตอบ
 # ==========================================
