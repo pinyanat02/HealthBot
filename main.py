@@ -15,37 +15,62 @@ from linebot.v3.messaging import (
     Configuration,
     ReplyMessageRequest,
     TextMessage,
+    QuickReply,
+    QuickReplyItem,
+    MessageAction,
 )
 
 app = FastAPI()
-
 load_dotenv(override=True)
 
-# โหลดค่าจากไฟล์ .env
 get_access_token = os.getenv("ACCESS_TOKEN")
 get_channel_secret = os.getenv("CHANNEL_SECRET")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
+GOOGLE_SHEET_URL = (os.getenv("GOOGLE_SHEET_URL") or "").strip()
 
-# ตั้งค่าตำแหน่งไฟล์ CSV (ค้นหาในโฟลเดอร์เดียวกับ main.py อัตโนมัติ)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CSV_FILENAME = os.getenv("DATA_FILE") or "health_data.csv"
+CSV_FILENAME = (os.getenv("DATA_FILE") or "health_data.csv").strip()
 CSV_FILE_PATH = os.path.join(BASE_DIR, CSV_FILENAME)
 
-GROQ_MODEL = "openai/gpt-oss-120b"
+MAX_CONTEXT_CHARS = 6000
+MAX_MATCHED_ROWS = 8
+
+# เก็บข้อมูลเพศและชั้นเรียนชั่วคราวของแต่ละ User ID
+USER_PROFILES = {}
 
 configuration = Configuration(access_token=get_access_token)
 handler = WebhookHandler(channel_secret=get_channel_secret)
 
 
 # ==========================================
-# 1. อ่านและจัดรูปแบบข้อมูลจากไฟล์ CSV
+# 1. ส่งข้อมูลบันทึกลง Google Sheets
 # ==========================================
-MAX_CONTEXT_CHARS = 6000
-MAX_MATCHED_ROWS = 8
+def log_to_google_sheets(user_id: str, gender: str, grade: str, category: str, symptom: str, advice: str):
+    if not GOOGLE_SHEET_URL:
+        print("Warning: ยังไม่ได้ตั้งค่า GOOGLE_SHEET_URL ใน Environment")
+        return
 
+    payload = {
+        "user_id": user_id,
+        "gender": gender,
+        "grade": grade,
+        "category": category,
+        "symptom": symptom,
+        "advice": advice,
+    }
+    try:
+        res = requests.post(GOOGLE_SHEET_URL, json=payload, timeout=10)
+        print("Google Sheets Log Status:", res.status_code)
+    except Exception as e:
+        print("Google Sheets Log Error:", e)
+
+
+# ==========================================
+# 2. อ่านไฟล์ CSV และคัดเฉพาะแถวที่ตรงคำถาม
+# ==========================================
 def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
     if not os.path.exists(file_path):
-        print(f"Error: หาไฟล์ CSV ไม่เจอที่ -> {file_path}")
         raise FileNotFoundError(f"ไม่พบไฟล์ CSV: {file_path}")
 
     rows = None
@@ -62,14 +87,12 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
 
     headers = rows[0]
     q_lower = user_question.lower().strip()
-    # ลบคำฟุ่มเฟือยและช่องว่างออกจากคำถาม
     cleaned_q = re.sub(
         r"(บ้าง|ไหม|มั้ย|ครับ|ค่ะ|คะ|\?|\s+)",
         "",
         q_lower,
     )
 
-    # สร้างกลุ่มตัวอักษรภาษาไทยทีละ 3 ตัว เพื่อจับคู่คำที่พิมพ์ติดกัน
     q_ngrams = set()
     if len(cleaned_q) >= 3:
         for idx in range(len(cleaned_q) - 2):
@@ -90,18 +113,12 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
             if cell_val:
                 record_lines.append(f"{col_name}: {cell_val}")
                 cell_lower = cell_val.lower()
-
-                # 1. ข้อความในช่องตรงกับในคำถามทั้งหมด
                 if len(cell_lower) >= 2 and cell_lower in q_lower:
                     score += 30 if j == 0 else 15
-
-                # 2. แยกคำย่อยในช่อง CSV (ตามช่องว่าง คอมมา วงเล็บ) แล้วเทียบกับคำถาม
                 cell_tokens = [t for t in re.split(r"[\s,/()\-]+", cell_lower) if len(t) >= 2]
                 for token in cell_tokens:
                     if token in q_lower:
                         score += 15 if j == 0 else 6
-
-                # 3. จับคู่กลุ่มตัวอักษรภาษาไทย 3 ตัว (แก้ปัญหาพิมพ์ติดกันหรือคำใกล้เคียง)
                 for ng in q_ngrams:
                     if ng in cell_lower:
                         score += 4 if j == 0 else 1
@@ -111,10 +128,6 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
             scored_records.append((score, i, text_block))
 
     scored_records.sort(key=lambda x: (-x[0], x[1]))
-
-    # แสดงผลใน Render Logs เพื่อเช็กว่าค้นเจอแถวไหนบ้าง
-    top_debug = [(r[1], r[0]) for r in scored_records[:5]]
-    print(f"คำถาม: '{user_question}' | แถวที่ได้คะแนนสูงสุด (แถวที่, คะแนน): {top_debug}")
 
     selected_blocks = []
     total_chars = 0
@@ -128,23 +141,29 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
         total_chars += len(block)
 
     return "\n\n---\n\n".join(selected_blocks)
+
+
 # ==========================================
-# 2. ส่งคำถามและข้อมูลจาก CSV ให้ AI ตอบ
+# 3. ส่งคำถามให้ AI ตอบ + แยกหมวดหมู่โรคสำหรับบันทึกชีต
 # ==========================================
-def ask_ai_from_csv(user_question: str, csv_context: str) -> str:
+def ask_ai_from_csv(user_question: str, csv_context: str) -> tuple[str, str, str]:
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
 
-    system_prompt = f"""คุณคือผู้ช่วยตอบคำถามด้านสุขภาพภายในโรงเรียนผ่าน LINE Official Account
-กติกาที่ต้องปฏิบัติตามอย่างเคร่งครัด:
-1. ตอบคำถามโดยใช้ข้อมูลจาก "ฐานข้อมูลสุขภาพ (CSV)" ด้านล่างนี้เท่านั้น ห้ามนำความรู้จากภายนอกมาตอบ และห้ามคาดเดาข้อมูลที่ไม่มีระบุในตารางโดยเด็ดขาด
-2. หากคำถามของผู้ใช้ไม่มีคำตอบหรืออยู่นอกเหนือจากข้อมูลในตาราง ให้ตอบกลับอย่างสุภาพว่า "ขออภัย ยังไม่มีข้อมูลในส่วนนี้ในระบบ" และแนะนำให้ปรึกษาแพทย์หรือผู้เชี่ยวชาญ
-3. ใช้ภาษาไทยที่สุภาพ อ่านง่าย กระชับ เหมาะกับการอ่านบนหน้าจอมือถือ
+    system_prompt = f"""คุณคือผู้ช่วยคัดกรองอาการและให้คำแนะนำด้านสุขภาพผ่าน LINE Official Account
+กติกาการตอบคำถาม:
+1. ใช้ข้อมูลจาก "ฐานข้อมูลสุขภาพ" ด้านล่างนี้เป็นหลัก ห้ามแต่งข้อมูลทางการแพทย์ขึ้นมาเอง
+2. แบ่งคำตอบให้อ่านง่ายบนมือถือเป็น 2 ส่วน:
+   - คำแนะนำและการดูแลเบื้องต้น (เป็นข้อๆ สั้นกระชับ)
+   - 🏥 คำแนะนำการไปห้องพยาบาล (ระบุชัดเจนว่า 🔴 ควรไปทันที / 🟡 แนะนำให้ไปขอยาหรือนอนพัก / 🟢 ดูแลตัวเองเบื้องต้นได้ พร้อมเหตุผลสั้นๆ)
+3. หากคำถามอยู่นอกเหนือจากฐานข้อมูล ให้ตอบว่า "ขออภัย ยังไม่มีข้อมูลในส่วนนี้ในระบบ แนะนำให้ปรึกษาเจ้าหน้าที่ห้องพยาบาลเพิ่มเติม"
+4. บรรทัดสุดท้ายของคำตอบ ให้ระบุแท็กสรุปสำหรับระบบบันทึกข้อมูลในรูปแบบนี้เท่านั้น:
+[บันทึกข้อมูล: ประเภทโรค=<ระบุกลุ่มอาการสั้นๆ เช่น ไข้หวัด/ทางเดินหายใจ, ปวดศีรษะ, ทางเดินอาหาร, อุบัติเหตุ/แผล, อื่นๆ>, ห้องพยาบาล=<ควรไปทันที / แนะนำให้ไป / ดูแลเองได้>]
 
-=== ฐานข้อมูลสุขภาพ (CSV) ===
+=== ฐานข้อมูลสุขภาพ ===
 {csv_context}"""
 
     payload = {
@@ -161,17 +180,57 @@ def ask_ai_from_csv(user_question: str, csv_context: str) -> str:
     result = response.json()
 
     if response.status_code == 200 and result.get("choices"):
-        answer = result["choices"][0]["message"]["content"].strip()
-        if len(answer) > 4900:
-            answer = answer[:4900] + "..."
-        return answer
+        raw_answer = result["choices"][0]["message"]["content"].strip()
 
-    print("Groq API Error:", result)
-    return "ขออภัย กรุณาลองใหม่อีกครั้ง"
+        # ดึงค่าประเภทโรคและคำแนะนำห้องพยาบาลออกจากแท็กบรรทัดสุดท้าย
+        category = "ทั่วไป"
+        infirmary_status = "ดูในคำตอบ"
+        match = re.search(r"\[บันทึกข้อมูล:\s*ประเภทโรค=(.*?),\s*ห้องพยาบาล=(.*?)\]", raw_answer)
+        if match:
+            category = match.group(1).strip()
+            infirmary_status = match.group(2).strip()
+
+        # ลบแท็กออกก่อนส่งข้อความให้ผู้ใช้เห็นใน LINE
+        clean_answer = re.sub(r"\[บันทึกข้อมูล:.*?\]", "", raw_answer).strip()
+        if len(clean_answer) > 4900:
+            clean_answer = clean_answer[:4900] + "..."
+
+        return clean_answer, category, infirmary_status
+
+    print("Groq API Error:", response.status_code, result)
+    return "ขออภัย ระบบประมวลผลขัดข้องชั่วคราว กรุณาลองส่งคำถามใหม่อีกครั้ง", "ระบบขัดข้อง", "-"
 
 
 # ==========================================
-# 3. รับ Webhook และส่งคำตอบกลับ LINE
+# 4. สร้างปุ่ม Quick Reply สำหรับเลือกเพศและชั้นเรียน
+# ==========================================
+def build_gender_question() -> TextMessage:
+    return TextMessage(
+        text="ก่อนเริ่มสอบถามอาการ กรุณาเลือก **เพศ** ของคุณก่อน",
+        quick_reply=QuickReply(
+            items=[
+                QuickReplyItem(action=MessageAction(label="ชาย", text="เพศ: ชาย")),
+                QuickReplyItem(action=MessageAction(label="หญิง", text="เพศ: หญิง")),
+                QuickReplyItem(action=MessageAction(label="ไม่ระบุ", text="เพศ: ไม่ระบุ")),
+            ]
+        ),
+    )
+
+
+def build_grade_question() -> TextMessage:
+    grades = ["ม.4", "ม.5", "ม.6"]
+    items = [
+        QuickReplyItem(action=MessageAction(label=g, text=f"ชั้น: {g}"))
+        for g in grades
+    ]
+    return TextMessage(
+        text="กรุณาเลือก **ชั้นเรียน** ของคุณ",
+        quick_reply=QuickReply(items=items),
+    )
+
+
+# ==========================================
+# 5. รับ Webhook และจัดการลำดับการคุยใน LINE
 # ==========================================
 @app.post("/callback")
 async def callback(request: Request, x_line_signature: str = Header(None)):
@@ -180,32 +239,78 @@ async def callback(request: Request, x_line_signature: str = Header(None)):
     try:
         handler.handle(body_str, x_line_signature)
     except InvalidSignatureError:
-        print("Invalid signature. Please check your channel access token/channel secret.")
         raise HTTPException(status_code=400, detail="Invalid signature.")
-
     return "OK"
 
 
 @handler.add(MessageEvent, message=TextMessageContent)
 def handle_message(event: MessageEvent):
+    user_id = getattr(event.source, "user_id", None) or "unknown"
     user_message = event.message.text.strip()
 
-    try:
-        csv_content = read_csv_knowledge(CSV_FILE_PATH, user_message)
-        ai_reply = ask_ai_from_csv(user_message, csv_content)
-    except Exception as e:
-        print("Error:", e)
-        ai_reply = "ขออภัย กรุณาลองใหม่อีกครั้ง"
+    profile = USER_PROFILES.setdefault(user_id, {})
+
+    # 1. กรณีผู้ใช้กดปุ่มเลือกเพศ
+    if user_message.startswith("เพศ:"):
+        profile["gender"] = user_message.replace("เพศ:", "").strip()
+        reply_msg = build_grade_question()
+
+    # 2. กรณีผู้ใช้กดปุ่มเลือกชั้นเรียน
+    elif user_message.startswith("ชั้น:"):
+        profile["grade"] = user_message.replace("ชั้น:", "").strip()
+        pending_q = profile.pop("pending_question", None)
+
+        if pending_q:
+            # ตอบคำถามที่ผู้ใช้พิมพ์ค้างไว้ก่อนเลือกข้อมูลทันที
+            csv_content = read_csv_knowledge(CSV_FILE_PATH, pending_q)
+            ai_reply, category, infirmary_status = ask_ai_from_csv(pending_q, csv_content)
+            log_to_google_sheets(
+                user_id, profile["gender"], profile["grade"], category, pending_q, infirmary_status
+            )
+            reply_msg = TextMessage(text=ai_reply)
+        else:
+            reply_msg = TextMessage(
+                text=f"บันทึกข้อมูลเรียบร้อย (เพศ: {profile['gender']} | ชั้น: {profile['grade']})\nพิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย"
+            )
+
+    # 3. กรณีผู้ใช้ขอเปลี่ยนข้อมูลส่วนตัวใหม่
+    elif user_message in ("เปลี่ยนข้อมูล", "ลงทะเบียนใหม่", "ตั้งค่าใหม่"):
+        USER_PROFILES[user_id] = {}
+        reply_msg = build_gender_question()
+
+    # 4. กรณีผู้ใช้พิมพ์ถามอาการ แต่ยังไม่มีข้อมูลเพศหรือชั้นเรียน
+    elif "gender" not in profile:
+        profile["pending_question"] = user_message
+        reply_msg = build_gender_question()
+
+    elif "grade" not in profile:
+        profile["pending_question"] = user_message
+        reply_msg = build_grade_question()
+
+    # 5. กรณีมีข้อมูลครบแล้ว -> ตอบคำถาม + บันทึกลง Google Sheets
+    else:
+        try:
+            csv_content = read_csv_knowledge(CSV_FILE_PATH, user_message)
+            ai_reply, category, infirmary_status = ask_ai_from_csv(user_message, csv_content)
+            log_to_google_sheets(
+                user_id, profile["gender"], profile["grade"], category, user_message, infirmary_status
+            )
+        except Exception as e:
+            print("Error:", e)
+            ai_reply = "ขออภัย ไม่สามารถอ่านข้อมูลจากไฟล์ CSV ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง"
+
+        reply_msg = TextMessage(text=ai_reply)
 
     with ApiClient(configuration) as api_client:
         line_bot_api = MessagingApi(api_client)
         line_bot_api.reply_message(
             ReplyMessageRequest(
                 reply_token=event.reply_token,
-                messages=[TextMessage(text=ai_reply)],
+                messages=[reply_msg],
             )
         )
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    port = int(os.getenv("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
