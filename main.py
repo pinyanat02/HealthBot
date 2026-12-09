@@ -206,7 +206,7 @@ def ask_ai_from_csv(user_question: str, csv_context: str) -> tuple[str, str, str
 # ==========================================
 def build_gender_question() -> TextMessage:
     return TextMessage(
-        text="ก่อนเริ่มสอบถามอาการ กรุณาเลือก **เพศ** ของคุณก่อน",
+        text="ก่อนเริ่มสอบถามอาการ กรุณาเลือกเพศของคุณก่อน",
         quick_reply=QuickReply(
             items=[
                 QuickReplyItem(action=MessageAction(label="ชาย", text="เพศ: ชาย")),
@@ -224,7 +224,7 @@ def build_grade_question() -> TextMessage:
         for g in grades
     ]
     return TextMessage(
-        text="กรุณาเลือก **ชั้นเรียน** ของคุณ",
+        text="กรุณาเลือกชั้นเรียนของคุณ",
         quick_reply=QuickReply(items=items),
     )
 
