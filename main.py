@@ -1,7 +1,9 @@
+import asyncio
 import csv
 import math
 import os
 import re
+import threading
 from collections import Counter
 
 import requests
@@ -26,8 +28,8 @@ from linebot.v3.webhooks import MessageEvent, TextMessageContent
 app = FastAPI()
 load_dotenv(override=True)
 
-get_access_token = os.getenv("ACCESS_TOKEN")
-get_channel_secret = os.getenv("CHANNEL_SECRET")
+get_access_token = (os.getenv("ACCESS_TOKEN") or "").strip()
+get_channel_secret = (os.getenv("CHANNEL_SECRET") or "").strip()
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
 GOOGLE_SHEET_URL = (os.getenv("GOOGLE_SHEET_URL") or "").strip()
@@ -40,8 +42,9 @@ MAX_CONTEXT_CHARS = 6000
 MAX_MATCHED_ROWS = 8
 NO_DATA_REPLY = "ขออภัย ยังไม่มีข้อมูลในส่วนนี้ในระบบ แนะนำให้ปรึกษาเจ้าหน้าที่ห้องพยาบาลเพิ่มเติม"
 
-# เก็บข้อมูลเพศและชั้นเรียนชั่วคราวของแต่ละ User ID
+# เก็บข้อมูลเพศและชั้นเรียนชั่วคราวของแต่ละ User ID (หายเมื่อเซิร์ฟเวอร์รีสตาร์ท)
 USER_PROFILES = {}
+_PROFILE_LOCK = threading.Lock()
 
 # แคชดัชนี CSV เพื่อลดการอ่านไฟล์ซ้ำทุกครั้งที่นักเรียนทักแชท
 _CSV_CACHE = {
@@ -50,19 +53,59 @@ _CSV_CACHE = {
     "records": [],
     "idf": {},
 }
+_CSV_CACHE_LOCK = threading.Lock()
 
-# แปลงคำภาษาพูดของนักเรียน -> คำที่มักอยู่ในฐานข้อมูล
+# แทนที่คำภาษาพูด -> คำมาตรฐานก่อนตัด 3-gram
+# หมายเหตุ: "พารา" แทนเป็น "พาราเซตามอล" ตรงๆ เพื่อไม่ให้ได้โบนัสคำซ้ำสองเท่า
 THAI_SYNONYMS = {
-    "ปวดหัว": "ปวดศีรษะ",
-    "เวียนหัว": "เวียนศีรษะ",
-    "มึนหัว": "เวียนศีรษะ",
+    "ไข้ขึ้น": "มีไข้",
+    "ไข้มา": "มีไข้",
     "ตัวร้อน": "มีไข้",
-    "พารา": "พาราเซตามอล",
+    "ตัวรุม": "มีไข้",
+    "เป็นไข้": "มีไข้",
+    "ปวดท้องเมนส์": "ปวดประจำเดือน",
     "ปวดเมนส์": "ปวดประจำเดือน",
     "เมนส์": "ประจำเดือน",
-    "อ้วก": "อาเจียน",
+    "ผื่นขึ้น": "ผื่น",
+    "ตุ่มขึ้น": "ตุ่ม",
+    "สิวขึ้น": "สิว",
+    "เลือดออกจมูก": "เลือดกำเดาไหล",
+    "ปวดหัว": "ปวดหัว ปวดศีรษะ",
+    "เวียนหัว": "เวียนหัว เวียนศีรษะ",
+    "มึนหัว": "เวียนศีรษะ",
+    "พารา": "พาราเซตามอล",
+    "อ้วก": "อ้วก อาเจียน",
     "ถ่ายเหลว": "ท้องเสีย",
-    "มีดบาด": "แผล",
+    "จู๊ดๆ": "ท้องเสีย",
+    "มีดบาด": "มีดบาด แผล",
+}
+
+# แทนที่คำทั่วไป/คำลงท้ายด้วยช่องว่าง เพื่อกัน 3-gram ข้ามคำ
+# ใช้ lookbehind/lookahead ป้องกันการตัดกลางคำจริง เช่น
+# - "นะ" ใน ปฏิชีวนะ / ภาชนะ / ลักษณะ / สถานะ / แนะนำ
+# - "ไหม" ใน แผลไหม้ / ไฟไหม้ / ตัดไหม / ไหมเย็บ
+# - นำ "ขึ้น"/"ลง" ออกเพื่อกันตัดคำอย่าง ดีขึ้น / รุนแรงขึ้น / ไข้ไม่ลง / แมลง / ข้อเท้าแพลง / เปลี่ยนแปลง
+STOP_PATTERN = re.compile(
+    r"(เกิดจากอะไร|เพราะเหตุใด|เพราะอะไร|ควรทำอย่างไร|ต้องทำอย่างไร|ทำอย่างไรดี|ทำอย่างไร|"
+    r"ทำไงดี|ทำไง|ยังไงดี|ยังไง|อย่างไร|หรือเปล่า|ได้ไหม|ดีไหม|ปกติไหม|ผิดปกติไหม|อันตรายไหม|"
+    r"ครับผม|ครับ|ค่ะ|นะคะ|นะครับ|จ้า|จ๊ะ|หน่อย|บ้าง|มั้ย|"
+    r"(?:คะ|ไหม)(?=$|[\s!?？.,])|"
+    r"(?<!ชีว)(?<!ภาช)(?<!ลัก)(?<!สถา)นะ(?=$|[\s!?？.,])|"
+    r"ต้องทำ|ควรทำ|ควร|ต้อง|มาก|เลย|แล้ว|"
+    r"\?|!|？|\s+|[,/()\-.:])"
+)
+
+# คำสั้น 2 ตัวอักษรที่พบบ่อยเกินไปหรือไม่สื่ออาการ
+# (คำทางการแพทย์อย่าง ไอ, หู, คอ, ตา, ไต, ขา, ยา, ฝี ยังเก็บไว้จับคู่ตรงคำ)
+STOP_SHORT_WORDS = {
+    "นำ", "ปี", "ใน", "มา", "ไป", "ได้", "ให้", "ทำ", "กิน", "มี", "ดี",
+    "ก็", "จะ", "ที่", "คน", "กด", "วัน", "ของ", "กับ", "และ", "แต่", "เป็น",
+}
+
+GREETINGS = {
+    "สวัสดี", "สวัสดีครับ", "สวัสดีค่ะ", "หวัดดี",
+    "ดีครับ", "ดีค่ะ", "ฮัลโหล", "hello", "hi",
+    "test", "ทดสอบ", "ขอบคุณ", "ขอบคุณครับ", "ขอบคุณค่ะ",
 }
 
 configuration = Configuration(access_token=get_access_token)
@@ -93,18 +136,57 @@ def log_to_google_sheets(user_id: str, gender: str, grade: str, category: str, s
 
 
 # ==========================================
-# 2. อ่านไฟล์ CSV และคัดเฉพาะแถวที่ตรงคำถาม (IDF + ชื่อคอลัมน์จริง)
+# 2. ตรวจจับคำทักทาย/คำขอบคุณก่อนส่งเข้าค้นหา CSV
 # ==========================================
-def _make_ngrams(text: str, n: int = 3) -> set:
-    # ไม่ตัดคำว่า "ดี" เปล่าๆ เพื่อป้องกันการตัดกลางคำอย่าง "สวัสดี"
-    cleaned = re.sub(
-        r"(บ้าง|มั้ย|ไหม|ครับผม|ครับ|ค่ะ|คะ|นะ|จ้า|หน่อย|หรือเปล่า|ได้ไหม|ดีไหม|เลย|แล้ว|\?|!|？|\s+|[,/()\-.:])",
-        "",
-        text.lower(),
-    )
-    if len(cleaned) >= n:
-        return {cleaned[idx : idx + n] for idx in range(len(cleaned) - n + 1)}
-    return {cleaned} if cleaned else set()
+def _strip_greeting_noise(text: str) -> str:
+    t = re.sub(r"[\s!?？.,~ๆ]+", "", text.lower().strip())
+    if not t:
+        return ""
+    if t in GREETINGS:
+        return t
+    return re.sub(r"(?:ครับผม|ครับ|ค่ะ|คะ|นะคะ|นะครับ|นะ|จ้า|จ๊ะ|มาก|เลย)+$", "", t)
+
+
+def is_greeting(text: str) -> bool:
+    t_core = _strip_greeting_noise(text)
+    return bool(t_core) and (t_core in GREETINGS)
+
+
+def build_greeting_reply(text: str) -> TextMessage:
+    t_core = _strip_greeting_noise(text)
+    if t_core.startswith("ขอบคุณ"):
+        return TextMessage(text="ยินดีครับ หากมีอาการหรือคำถามสุขภาพเพิ่มเติม พิมพ์สอบถามได้เลยครับ")
+    if t_core in ("test", "ทดสอบ"):
+        return TextMessage(text="ระบบพร้อมใช้งานครับ พิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย")
+    return TextMessage(text="สวัสดีครับ พิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลยครับ")
+
+
+# ==========================================
+# 3. อ่านไฟล์ CSV และคัดเฉพาะแถวที่ตรงคำถาม (IDF + ชื่อคอลัมน์จริง)
+# ==========================================
+def _extract_tokens_and_ngrams(text: str, n: int = 3):
+    cleaned = STOP_PATTERN.sub(" ", text.lower())
+    chunks = list(dict.fromkeys(c for c in cleaned.split() if len(c) >= 2))
+    ngrams = set()
+    short_words = set()
+    for ch in chunks:
+        if len(ch) >= n:
+            for idx in range(len(ch) - n + 1):
+                ngrams.add(ch[idx : idx + n])
+        elif len(ch) == 2 and not ch.isdigit() and ch not in STOP_SHORT_WORDS:
+            short_words.add(ch)
+    return ngrams, short_words, chunks
+
+
+def _normalize_query(q: str) -> str:
+    s = q.lower().strip()
+    # เรียงคำยาวก่อน เช่น "ปวดท้องเมนส์" จะถูกแทนที่ก่อน "เมนส์"
+    for slang in sorted(THAI_SYNONYMS.keys(), key=len, reverse=True):
+        if slang in s:
+            if slang == "พารา" and "พาราเซตามอล" in s:
+                continue
+            s = s.replace(slang, f" {THAI_SYNONYMS[slang]} ")
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def _load_csv_index(file_path: str):
@@ -112,90 +194,98 @@ def _load_csv_index(file_path: str):
         raise FileNotFoundError(f"ไม่พบไฟล์ CSV: {file_path}")
 
     mtime = os.path.getmtime(file_path)
-    if _CSV_CACHE["path"] == file_path and _CSV_CACHE["mtime"] == mtime:
-        return _CSV_CACHE["records"], _CSV_CACHE["idf"]
+    with _CSV_CACHE_LOCK:
+        if _CSV_CACHE["path"] == file_path and _CSV_CACHE["mtime"] == mtime:
+            return _CSV_CACHE["records"], _CSV_CACHE["idf"]
 
-    rows = None
-    for enc in ("utf-8-sig", "cp874"):
-        try:
-            with open(file_path, "r", encoding=enc, newline="") as f:
-                rows = list(csv.reader(f))
-                break
-        except UnicodeDecodeError:
-            continue
+        rows = None
+        for enc in ("utf-8-sig", "cp874"):
+            try:
+                with open(file_path, "r", encoding=enc, newline="") as f:
+                    rows = list(csv.reader(f))
+                    break
+            except UnicodeDecodeError:
+                continue
 
-    if not rows or len(rows) <= 1:
-        raise ValueError("ไฟล์ CSV ว่างเปล่า หรือมีเฉพาะหัวตารางไม่มีข้อมูล")
+        if not rows or len(rows) <= 1:
+            raise ValueError("ไฟล์ CSV ว่างเปล่า หรือมีเฉพาะหัวตารางไม่มีข้อมูล")
 
-    headers = [h.strip() for h in rows[0]]
-    records = []
-    df_counts = Counter()
+        headers = [h.strip() for h in rows[0]]
+        records = []
+        df_counts = Counter()
 
-    for i, row in enumerate(rows[1:], start=1):
-        if "".join(row).strip() == "":
-            continue
+        for i, row in enumerate(rows[1:], start=1):
+            if "".join(row).strip() == "":
+                continue
 
-        row_dict = {
-            headers[j]: (row[j].strip() if j < len(row) and row[j] else "")
-            for j in range(len(headers))
-        }
-        cat_ng = _make_ngrams(row_dict.get("หมวดหมู่", ""))
-        q_ng = _make_ngrams(row_dict.get("คำถาม", ""))
-        a_ng = _make_ngrams(row_dict.get("คำตอบที่ถูกต้อง", ""))
+            row_dict = {
+                headers[j]: (row[j].strip() if j < len(row) and row[j] else "")
+                for j in range(len(headers))
+            }
+            cat_ng, cat_sw, _ = _extract_tokens_and_ngrams(row_dict.get("หมวดหมู่", ""))
+            q_ng, q_sw, _ = _extract_tokens_and_ngrams(row_dict.get("คำถาม", ""))
+            a_ng, a_sw, _ = _extract_tokens_and_ngrams(row_dict.get("คำตอบที่ถูกต้อง", ""))
 
-        for ng in (cat_ng | q_ng | a_ng):
-            df_counts[ng] += 1
+            for ng in (cat_ng | q_ng | a_ng):
+                df_counts[ng] += 1
 
-        records.append((i, row_dict, cat_ng, q_ng, a_ng))
+            records.append((i, row_dict, cat_ng, q_ng, a_ng, cat_sw, q_sw, a_sw))
 
-    total_docs = len(records)
-    idf = {ng: math.log((total_docs + 1) / (cnt + 1)) + 1.0 for ng, cnt in df_counts.items()}
+        total_docs = len(records)
+        idf = {ng: math.log((total_docs + 1) / (cnt + 1)) + 1.0 for ng, cnt in df_counts.items()}
 
-    _CSV_CACHE.update({
-        "path": file_path,
-        "mtime": mtime,
-        "records": records,
-        "idf": idf,
-    })
-    return records, idf
+        _CSV_CACHE.update({
+            "path": file_path,
+            "mtime": mtime,
+            "records": records,
+            "idf": idf,
+        })
+        return records, idf
 
 
 def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
     records, idf = _load_csv_index(file_path)
 
-    q_lower = user_question.lower().strip()
-    if not q_lower:
+    q_norm = _normalize_query(user_question)
+    if not q_norm:
         return ""
 
-    q_exp = q_lower
-    for slang, formal in THAI_SYNONYMS.items():
-        if slang in q_lower and formal not in q_exp:
-            q_exp += " " + formal
-
-    u_ng = _make_ngrams(q_exp)
-    u_ng_raw = _make_ngrams(q_lower)
-    q_phrases = [p for p in re.split(r"[\s,/()\-?]+", q_exp) if len(p) >= 3]
+    u_ng, u_sw, u_chunks = _extract_tokens_and_ngrams(q_norm)
+    if not u_ng and not u_sw and not u_chunks:
+        return ""
 
     scored_records = []
-    for i, rd, cat_ng, q_ng, a_ng in records:
+    for i, rd, cat_ng, q_ng, a_ng, cat_sw, q_sw, a_sw in records:
         score = 0.0
 
         # ถ่วงน้ำหนัก IDF โดยเน้น คำถาม > หมวดหมู่ > คำตอบที่ถูกต้อง (ข้าม ข้อ และ URL)
         for ng in (u_ng & q_ng):
-            score += idf.get(ng, 1.0) * (3.0 if ng in u_ng_raw else 1.8)
+            score += idf.get(ng, 1.0) * 3.0
         for ng in (u_ng & cat_ng):
-            score += idf.get(ng, 1.0) * (1.2 if ng in u_ng_raw else 0.8)
+            score += idf.get(ng, 1.0) * 1.2
         for ng in (u_ng & a_ng):
-            score += idf.get(ng, 1.0) * (0.8 if ng in u_ng_raw else 0.5)
+            score += idf.get(ng, 1.0) * 0.8
 
-        # โบนัสเมื่อวลีในคำถามนักเรียนไปปรากฏอยู่ในคอลัมน์ "คำถาม"
         question_text = rd.get("คำถาม", "").lower()
-        for ph in q_phrases:
-            if ph in question_text:
-                score += 6.0
+        category_text = rd.get("หมวดหมู่", "").lower()
 
-        # ตัดแถวที่คะแนน 0 ทิ้ง
-        if score <= 0:
+        # จับคำสั้น 2 ตัวอักษรแบบตรงคำ (เช่น "ไอ") เพื่อไม่ให้ไปชนคำอย่าง "ไอบูโพรเฟน"
+        for sw in u_sw:
+            if sw in q_sw:
+                score += 6.0
+            elif sw in cat_sw:
+                score += 3.0
+            elif sw in a_sw:
+                score += 1.5
+
+        # โบนัสเมื่อคำหลักตรงในคอลัมน์ "คำถาม" หรือ "หมวดหมู่"
+        for ch in u_chunks:
+            if len(ch) >= 3 and ch in question_text:
+                score += 8.0
+            elif len(ch) >= 3 and ch in category_text:
+                score += 3.5
+
+        if score < 5.0:
             continue
 
         # ตัดคอลัมน์ URL อ้างอิง ออกเพื่อประหยัด Token
@@ -231,7 +321,7 @@ def read_csv_knowledge(file_path: str, user_question: str = "") -> str:
 
 
 # ==========================================
-# 3. ส่งคำถามให้ AI ตอบ + แยกหมวดหมู่โรคสำหรับบันทึกชีต
+# 4. ส่งคำถามให้ AI ตอบ + แยกหมวดหมู่โรคสำหรับบันทึกชีต
 # ==========================================
 def ask_ai_from_csv(user_question: str, csv_context: str) -> tuple[str, str, str]:
     if not GROQ_API_KEY:
@@ -330,7 +420,7 @@ def ask_ai_from_csv(user_question: str, csv_context: str) -> tuple[str, str, str
 
 
 # ==========================================
-# 4. สร้างปุ่ม Quick Reply สำหรับเลือกเพศและชั้นเรียน
+# 5. สร้างปุ่ม Quick Reply สำหรับเลือกเพศและชั้นเรียน
 # ==========================================
 def build_gender_question() -> TextMessage:
     return TextMessage(
@@ -364,27 +454,36 @@ def process_health_question(user_id: str, profile: dict, question: str) -> TextM
 
     try:
         csv_content = read_csv_knowledge(CSV_FILE_PATH, question)
-        if not csv_content:
-            log_to_google_sheets(user_id, gender, grade, "นอกฐานข้อมูล", question, "-")
-            return TextMessage(text=NO_DATA_REPLY)
+    except (FileNotFoundError, ValueError, OSError) as e:
+        print("CSV Error:", e)
+        return TextMessage(text="ขออภัย ไม่สามารถอ่านข้อมูลจากไฟล์ CSV ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง")
+    except Exception as e:
+        print("Search Error:", e)
+        return TextMessage(text="ขออภัย ระบบประมวลผลขัดข้องชั่วคราว กรุณาลองส่งคำถามใหม่อีกครั้ง")
 
+    if not csv_content:
+        log_to_google_sheets(user_id, gender, grade, "นอกฐานข้อมูล", question, "-")
+        return TextMessage(text=NO_DATA_REPLY)
+
+    try:
         ai_reply, category, infirmary_status = ask_ai_from_csv(question, csv_content)
         log_to_google_sheets(user_id, gender, grade, category, question, infirmary_status)
         return TextMessage(text=ai_reply)
     except Exception as e:
-        print("Error:", e)
-        return TextMessage(text="ขออภัย ไม่สามารถอ่านข้อมูลจากไฟล์ CSV ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง")
+        print("Process Error:", e)
+        return TextMessage(text="ขออภัย ระบบประมวลผลขัดข้องชั่วคราว กรุณาลองส่งคำถามใหม่อีกครั้ง")
 
 
 # ==========================================
-# 5. รับ Webhook และจัดการลำดับการคุยใน LINE
+# 6. รับ Webhook และจัดการลำดับการคุยใน LINE
 # ==========================================
 @app.post("/callback")
 async def callback(request: Request, x_line_signature: str = Header(None)):
     body = await request.body()
     body_str = body.decode("utf-8")
     try:
-        handler.handle(body_str, x_line_signature)
+        # รันใน worker thread เพื่อไม่ให้ requests.post บล็อก Event Loop ของ FastAPI
+        await asyncio.to_thread(handler.handle, body_str, x_line_signature)
     except InvalidSignatureError:
         raise HTTPException(status_code=400, detail="Invalid signature.")
     return "OK"
@@ -395,62 +494,77 @@ def handle_message(event: MessageEvent):
     user_id = getattr(event.source, "user_id", None) or "unknown"
     user_message = event.message.text.strip()
 
-    profile = USER_PROFILES.setdefault(user_id, {})
+    question_to_process = None
+    profile_snap = None
+    reply_msg = None
 
-    # 1. กรณีผู้ใช้กดปุ่มเลือกเพศ
-    if user_message.startswith("เพศ:"):
-        profile["gender"] = user_message.replace("เพศ:", "", 1).strip() or "ไม่ระบุ"
-        if "grade" not in profile:
-            reply_msg = build_grade_question()
-        else:
-            pending_q = profile.pop("pending_question", None)
-            if pending_q:
-                reply_msg = process_health_question(user_id, profile, pending_q)
+    with _PROFILE_LOCK:
+        profile = USER_PROFILES.setdefault(user_id, {})
+
+        # 1. กรณีผู้ใช้กดปุ่มเลือกเพศ
+        if user_message.startswith("เพศ:"):
+            profile["gender"] = user_message.replace("เพศ:", "", 1).strip() or "ไม่ระบุ"
+            if "grade" not in profile:
+                reply_msg = build_grade_question()
             else:
-                reply_msg = TextMessage(
-                    text=f"บันทึกข้อมูลเรียบร้อย (เพศ: {profile['gender']} | ชั้น: {profile['grade']})\nพิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย"
-                )
+                question_to_process = profile.pop("pending_question", None)
+                profile_snap = dict(profile)
+                if not question_to_process:
+                    reply_msg = TextMessage(
+                        text=f"บันทึกข้อมูลเรียบร้อย (เพศ: {profile_snap['gender']} | ชั้น: {profile_snap['grade']})\nพิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย"
+                    )
 
-    # 2. กรณีผู้ใช้กดปุ่มเลือกชั้นเรียน
-    elif user_message.startswith("ชั้น:"):
-        profile["grade"] = user_message.replace("ชั้น:", "", 1).strip() or "ไม่ระบุ"
-        if "gender" not in profile:
+        # 2. กรณีผู้ใช้กดปุ่มเลือกชั้นเรียน
+        elif user_message.startswith("ชั้น:"):
+            profile["grade"] = user_message.replace("ชั้น:", "", 1).strip() or "ไม่ระบุ"
+            if "gender" not in profile:
+                reply_msg = build_gender_question()
+            else:
+                question_to_process = profile.pop("pending_question", None)
+                profile_snap = dict(profile)
+                if not question_to_process:
+                    reply_msg = TextMessage(
+                        text=f"บันทึกข้อมูลเรียบร้อย (เพศ: {profile_snap['gender']} | ชั้น: {profile_snap['grade']})\nพิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย"
+                    )
+
+        # 3. กรณีผู้ใช้ขอเปลี่ยนข้อมูลส่วนตัวใหม่
+        elif user_message in ("เปลี่ยนข้อมูล", "ลงทะเบียนใหม่", "ตั้งค่าใหม่"):
+            USER_PROFILES[user_id] = {}
             reply_msg = build_gender_question()
+
+        # 4. กรณีคำทักทาย/คำขอบคุณ (ตอบทันที ไม่เก็บเป็น pending_question และไม่ส่งเข้า AI)
+        elif is_greeting(user_message):
+            reply_msg = build_greeting_reply(user_message)
+
+        # 5. กรณีผู้ใช้พิมพ์ถามอาการ แต่ยังไม่มีข้อมูลเพศหรือชั้นเรียน
+        elif "gender" not in profile:
+            profile["pending_question"] = user_message
+            reply_msg = build_gender_question()
+
+        elif "grade" not in profile:
+            profile["pending_question"] = user_message
+            reply_msg = build_grade_question()
+
+        # 6. กรณีมีข้อมูลครบแล้ว -> เตรียมส่งไปค้นหา CSV + ถาม AI + บันทึกลง Google Sheets
         else:
-            pending_q = profile.pop("pending_question", None)
-            if pending_q:
-                reply_msg = process_health_question(user_id, profile, pending_q)
-            else:
-                reply_msg = TextMessage(
-                    text=f"บันทึกข้อมูลเรียบร้อย (เพศ: {profile['gender']} | ชั้น: {profile['grade']})\nพิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย"
+            question_to_process = user_message
+            profile_snap = dict(profile)
+
+    # เรียกงานที่ใช้เวลานาน (CSV/Groq/Sheets) นอก lock
+    if question_to_process is not None:
+        reply_msg = process_health_question(user_id, profile_snap, question_to_process)
+
+    try:
+        with ApiClient(configuration) as api_client:
+            line_bot_api = MessagingApi(api_client)
+            line_bot_api.reply_message(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[reply_msg],
                 )
-
-    # 3. กรณีผู้ใช้ขอเปลี่ยนข้อมูลส่วนตัวใหม่
-    elif user_message in ("เปลี่ยนข้อมูล", "ลงทะเบียนใหม่", "ตั้งค่าใหม่"):
-        USER_PROFILES[user_id] = {}
-        reply_msg = build_gender_question()
-
-    # 4. กรณีผู้ใช้พิมพ์ถามอาการ แต่ยังไม่มีข้อมูลเพศหรือชั้นเรียน
-    elif "gender" not in profile:
-        profile["pending_question"] = user_message
-        reply_msg = build_gender_question()
-
-    elif "grade" not in profile:
-        profile["pending_question"] = user_message
-        reply_msg = build_grade_question()
-
-    # 5. กรณีมีข้อมูลครบแล้ว -> ตอบคำถาม + บันทึกลง Google Sheets
-    else:
-        reply_msg = process_health_question(user_id, profile, user_message)
-
-    with ApiClient(configuration) as api_client:
-        line_bot_api = MessagingApi(api_client)
-        line_bot_api.reply_message(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[reply_msg],
             )
-        )
+    except Exception as e:
+        print("LINE Reply Error:", e)
 
 
 if __name__ == "__main__":
