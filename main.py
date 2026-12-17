@@ -155,10 +155,10 @@ def is_greeting(text: str) -> bool:
 def build_greeting_reply(text: str) -> TextMessage:
     t_core = _strip_greeting_noise(text)
     if t_core.startswith("ขอบคุณ"):
-        return TextMessage(text="ยินดีครับ หากมีอาการหรือคำถามสุขภาพเพิ่มเติม พิมพ์สอบถามได้เลยครับ")
+        return TextMessage(text="ยินดี หากมีอาการหรือคำถามสุขภาพเพิ่มเติม พิมพ์สอบถามได้เลย")
     if t_core in ("test", "ทดสอบ"):
         return TextMessage(text="ระบบพร้อมใช้งานครับ พิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย")
-    return TextMessage(text="สวัสดีครับ พิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลยครับ")
+    return TextMessage(text="สวัสดี พิมพ์อาการหรือคำถามสุขภาพที่ต้องการสอบถามได้เลย")
 
 
 # ==========================================
